@@ -25,6 +25,7 @@ if _tns_admin and os.path.isdir(_tns_admin):
         if "already been initialized" not in str(e).lower():
             raise
 
+import json
 import logging
 from typing import Any, Dict, List, Optional
 
@@ -168,6 +169,70 @@ def search_chunks_by_doc(
         return []
 
 
+def hybrid_search(
+    db: DatabaseManager,
+    search_text: str,
+    top_n: int = 10,
+    index_name: str = "DOC_CHUNKS_HVI",
+) -> List[Dict[str, Any]]:
+    """
+    Run DBMS_HYBRID_VECTOR.SEARCH with the given search_text.
+    Returns list of dicts with rowid, score, chunk_text, chunk_id.
+    (job_id is not a valid return.value for hybrid index.)
+    """
+    payload = {
+        "hybrid_index_name": index_name,
+        "search_text": search_text,
+        "return": {
+            "topN": top_n,
+            "values": ["rowid", "score", "chunk_text", "chunk_id"],
+        },
+    }
+    json_str = json.dumps(payload, ensure_ascii=False)
+    sql = """
+    SELECT DBMS_HYBRID_VECTOR.SEARCH(JSON(:payload)) AS result
+    FROM dual
+    """
+    try:
+        row = db.execute_query(sql, params={"payload": json_str}, fetch_one=True)
+        if not row or row[0] is None:
+            return []
+        raw = row[0]
+        # Result may be CLOB, str, or already parsed
+        if hasattr(raw, "read"):
+            raw = raw.read()
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        if isinstance(raw, str):
+            data = json.loads(raw)
+        else:
+            data = raw
+        # Oracle may return { "rows": [ [...] ] } or direct array; normalize to list of dicts
+        if isinstance(data, list):
+            rows = data
+        elif isinstance(data, dict) and "rows" in data:
+            rows = data["rows"]
+        else:
+            rows = data if isinstance(data, list) else []
+        result = []
+        for r in rows:
+            if isinstance(r, dict):
+                result.append(r)
+            elif isinstance(r, (list, tuple)):
+                keys = ["rowid", "score", "chunk_text", "chunk_id"]
+                result.append(dict(zip(keys, r[: len(keys)])))
+            else:
+                continue
+        logger.info("hybrid_search: found %s rows", len(result))
+        return result
+    except json.JSONDecodeError as e:
+        logger.error("hybrid_search: JSON decode failed %s", e, exc_info=True)
+        return []
+    except Exception as e:
+        logger.error("hybrid_search failed: %s", e, exc_info=True)
+        return []
+
+
 def get_scheduler_jobs(db: DatabaseManager) -> List[Dict[str, Any]]:
     """Get DBMS_SCHEDULER jobs status."""
     q = """
@@ -287,11 +352,58 @@ def render_knowledge_bot_tab(db: DatabaseManager):
     )
     top_k = st.slider("Number of chunks to use (top-k)", min_value=1, max_value=20, value=10)
 
-    col1, col2 = st.columns(2)
+    col1, col2, col3 = st.columns(3)
     with col1:
         search_only = st.button("🔍 Show similar chunks only")
     with col2:
+        hybrid_search_click = st.button("🔀 Hybrid search")
+    with col3:
         ask_rag = st.button("💬 Get RAG answer")
+
+    if hybrid_search_click:
+        if not query.strip():
+            st.warning("Enter a search text first.")
+        else:
+            with st.spinner("Hybrid searching..."):
+                try:
+                    chunks = hybrid_search(db, query.strip(), top_n=top_k)
+                except Exception as e:
+                    st.error(f"Hybrid search failed: {e}")
+                    chunks = []
+            if not chunks:
+                st.info("No results from hybrid search.")
+            else:
+                # RAG answer based on hybrid search results
+                with st.spinner("Generating answer from hybrid results..."):
+                    try:
+                        _, oci_config, compartment_id = get_oci_client()
+                        context = "\n\n".join(c.get("chunk_text", "") or "" for c in chunks)
+                        answer = chat_with_context(
+                            oci_config,
+                            compartment_id,
+                            context=context,
+                            question=query.strip(),
+                        )
+                    except Exception as e:
+                        st.error(f"Failed to get answer: {e}")
+                        answer = None
+                if answer:
+                    st.subheader("Answer")
+                    st.write(answer)
+                    st.divider()
+                st.subheader(f"🔀 Top {len(chunks)} Hybrid Search Results (source)")
+                for i, c in enumerate(chunks, 1):
+                    st.markdown(f"""
+---
+### 📌 Chunk {i}
+| Property | Value |
+|----------|-------|
+| **Score** | `{c.get('score', 'N/A')}` |
+| **Chunk ID** | {c.get('chunk_id', 'N/A')} |
+| **Row ID** | `{c.get('rowid', 'N/A')}` |
+""")
+                    chunk_text = c.get("chunk_text", "") or ""
+                    st.code(chunk_text[:1000] + ("..." if len(chunk_text) > 1000 else ""), language=None)
 
     if search_only:
         if not query.strip():

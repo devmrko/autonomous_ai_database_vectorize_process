@@ -72,6 +72,26 @@ def _get_pool():
     return _pool
 
 
+def _read_lob(val: Any) -> Any:
+    """If val is a LOB (has .read()), read and return string; else return val."""
+    if val is None:
+        return val
+    if hasattr(val, "read"):
+        try:
+            data = val.read()
+            return data.decode("utf-8") if isinstance(data, bytes) else data
+        except Exception:
+            return val
+    return val
+
+
+def _row_read_lobs(row: Optional[Tuple]) -> Any:
+    """Replace LOBs in a row with their string content (while connection is still open)."""
+    if row is None:
+        return row
+    return tuple(_read_lob(cell) for cell in row)
+
+
 class DatabaseManager:
     """Simple Oracle DB manager using oracledb connection pool."""
 
@@ -86,7 +106,7 @@ class DatabaseManager:
         fetch_all: bool = True,
         commit: bool = False,
     ) -> Any:
-        """Execute a query. Returns one row, list of rows, or None."""
+        """Execute a query. Returns one row, list of rows, or None. LOBs are read before releasing connection."""
         conn = self._pool.acquire()
         cursor = None
         try:
@@ -95,9 +115,11 @@ class DatabaseManager:
             if commit:
                 conn.commit()
             if fetch_one:
-                return cursor.fetchone()
+                row = cursor.fetchone()
+                return _row_read_lobs(row)
             if fetch_all:
-                return cursor.fetchall()
+                rows = cursor.fetchall()
+                return [_row_read_lobs(r) for r in rows] if rows else []
             return None
         finally:
             if cursor:
